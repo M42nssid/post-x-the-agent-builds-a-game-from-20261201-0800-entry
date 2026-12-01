@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Comet Dodge — built from one prompt</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #0b0614; }
+  canvas { display: block; width: 100vw; height: 100vh; touch-action: none; }
+  #hint {
+    position: fixed; left: 0; right: 0; bottom: 18px; text-align: center;
+    font: 600 15px/1.4 "JetBrains Mono", ui-monospace, monospace;
+    color: rgba(255, 255, 255, 0.55); letter-spacing: 0.12em;
+    pointer-events: none; user-select: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="hint">ARROWS / WASD TO STEER &middot; ONE HIT ENDS THE RUN</div>
+<script>
+'use strict';
+// COMET DODGE — a tiny browser game built from one prompt:
+// "Build a tiny browser game: a neon comet dodges asteroids,
+//  arrow keys to steer, score climbs, one hit ends the run."
+//
+// Controls: Arrow keys / WASD, or drag with mouse / touch.
+// ?autoplay=1 runs a built-in autopilot so the game plays itself
+// (used to record the game running). The autopilot uses a fixed
+// seed, so its run is the same every time.
+
+// Fixed-seed RNG so autoplay (and replays) are deterministic.
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const params = new URLSearchParams(location.search);
+const AUTOPLAY = params.get('autoplay') === '1';
+const rand = mulberry32(20261201);
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+let W = 0, H = 0, DPR = 1;
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = Math.round(W * DPR);
+  canvas.height = Math.round(H * DPR);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener('resize', resize);
+resize();
+
+// Starfield background, laid out once per resize.
+let stars = [];
+function makeStars() {
+  stars = [];
+  const n = Math.round((W * H) / 9000);
+  for (let i = 0; i < n; i++) {
+    stars.push({ x: rand() * W, y: rand() * H, r: 0.5 + rand() * 1.6, tw: rand() * Math.PI * 2 });
+  }
+}
+makeStars();
+window.addEventListener('resize', makeStars);
+
+const MAGENTA = '#ff2e88';
+const CYAN = '#37e6ff';
+const GOLD = '#ffd166';
+
+const comet = { x: 0, y: 0, vx: 0, vy: 0, r: 16, trail: [] };
+const keys = {};
+let asteroids = [];
+let score = 0, best = 0, elapsed = 0;
+let state = 'ready'; // ready | playing | over
+let spawnTimer = 0, speedRamp = 1;
+let flash = 0;
+
+function reset() {
+  comet.x = W / 2; comet.y = H * 0.72;
+  comet.vx = 0; comet.vy = 0; comet.trail = [];
+  asteroids = [];
+  score = 0; elapsed = 0; spawnTimer = 0; speedRamp = 1; flash = 0;
+}
+
+function startGame() {
+  reset();
+  state = 'playing';
+  document.getElementById('hint').style.display = 'none';
+}
+
+function spawnAsteroid() {
+  const r = 14 + rand() * 30;
+  asteroids.push({
+    x: r + rand() * (W - 2 * r),
+    y: -r - 10,
+    r,
+    vy: (140 + rand() * 160) * speedRamp,
+    vx: (rand() - 0.5) * 90,
+    rot: rand() * Math.PI * 2,
+    vr: (rand() - 0.5) * 1.6,
+    shade: 0.55 + rand() * 0.45,
+  });
+}
+
+function steer(dt) {
+  // Keyboard / touch target.
+  let ax = 0, ay = 0;
+  if (keys.ArrowLeft || keys.KeyA) ax -= 1;
+  if (keys.ArrowRight || keys.KeyD) ax += 1;
+  if (keys.ArrowUp || keys.KeyW) ay -= 1;
+  if (keys.ArrowDown || keys.KeyS) ay += 1;
+  if (pointer.active) {
+    const dx = pointer.x - comet.x, dy = pointer.y - comet.y;
+    const d = Math.hypot(dx, dy);
+    if (d > 12) { ax = dx / d; ay = dy / d; }
+  }
+  if (AUTOPLAY && state === 'playing') {
+    // Autopilot: dodge the nearest asteroid ahead, drift back to centre.
+    let threat = null, threatD = Infinity;
+    for (const a of asteroids) {
+      if (a.y < comet.y + 40 && a.y > comet.y - 320) {
+        const d = Math.abs(a.x - comet.x);
+        if (d < threatD) { threatD = d; threat = a; }
+      }
+    }
+    if (threat && threatD < threat.r + 90) {
+      ax = threat.x < comet.x ? 1 : -1;
+      ay = -0.25;
+    } else {
+      ax = (W / 2 - comet.x) / 240;
+      ay = ((H * 0.66) - comet.y) / 240;
+    }
+    const m = Math.hypot(ax, ay) || 1;
+    ax /= m; ay /= m;
+  }
+  const ACCEL = 2600;
+  comet.vx += ax * ACCEL * dt;
+  comet.vy += ay * ACCEL * dt;
+  comet.vx *= Math.pow(0.12, dt);
+  comet.vy *= Math.pow(0.12, dt);
+  const sp = Math.hypot(comet.vx, comet.vy), MAX = 620;
+  if (sp > MAX) { comet.vx *= MAX / sp; comet.vy *= MAX / sp; }
+  comet.x += comet.vx * dt;
+  comet.y += comet.vy * dt;
+  comet.x = Math.max(comet.r, Math.min(W - comet.r, comet.x));
+  comet.y = Math.max(comet.r, Math.min(H - comet.r, comet.y));
+  comet.trail.push({ x: comet.x, y: comet.y });
+  if (comet.trail.length > 22) comet.trail.shift();
+}
+
+function update(dt) {
+  if (state !== 'playing') return;
+  elapsed += dt;
+  score = Math.floor(elapsed * 10);
+  speedRamp = 1 + elapsed * 0.022;
+  spawnTimer -= dt;
+  if (spawnTimer <= 0) {
+    spawnAsteroid();
+    spawnTimer = Math.max(0.28, 0.85 - elapsed * 0.008);
+  }
+  steer(dt);
+  for (const a of asteroids) {
+    a.y += a.vy * dt;
+    a.x += a.vx * dt;
+    a.rot += a.vr * dt;
+  }
+  asteroids = asteroids.filter((a) => a.y - a.r < H + 40);
+  for (const a of asteroids) {
+    const d = Math.hypot(a.x - comet.x, a.y - comet.y);
+    if (d < a.r + comet.r * 0.78) {
+      state = 'over';
+      flash = 1;
+      best = Math.max(best, score);
+      break;
+    }
+  }
+}
+
+function drawAsteroid(a) {
+  ctx.save();
+  ctx.translate(a.x, a.y);
+  ctx.rotate(a.rot);
+  ctx.beginPath();
+  const spikes = 9;
+  for (let i = 0; i <= spikes; i++) {
+    const ang = (i / spikes) * Math.PI * 2;
+    const rr = a.r * (0.78 + 0.22 * Math.sin(i * 2.7 + a.r));
+    const px = Math.cos(ang) * rr, py = Math.sin(ang) * rr;
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+  ctx.fillStyle = `rgba(148, 130, 168, ${a.shade})`;
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255, 209, 102, 0.55)';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(-a.r * 0.25, -a.r * 0.2, a.r * 0.28, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.28)';
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawComet() {
+  const t = comet.trail;
+  for (let i = 0; i < t.length; i++) {
+    const p = t[i], f = i / t.length;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, comet.r * f * 0.9, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(255, 46, 136, ${0.35 * f})`;
+    ctx.fill();
+  }
+  const g = ctx.createRadialGradient(comet.x, comet.y, 2, comet.x, comet.y, comet.r * 2.4);
+  g.addColorStop(0, 'rgba(255, 255, 255, 0.95)');
+  g.addColorStop(0.25, MAGENTA);
+  g.addColorStop(0.6, 'rgba(255, 46, 136, 0.35)');
+  g.addColorStop(1, 'rgba(255, 46, 136, 0)');
+  ctx.beginPath();
+  ctx.arc(comet.x, comet.y, comet.r * 2.4, 0, Math.PI * 2);
+  ctx.fillStyle = g;
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(comet.x, comet.y, comet.r * 0.62, 0, Math.PI * 2);
+  ctx.fillStyle = '#ffffff';
+  ctx.fill();
+}
+
+function drawBackground(now) {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#12082b');
+  g.addColorStop(0.55, '#0b0614');
+  g.addColorStop(1, '#1c0630');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+  for (const s of stars) {
+    const a = 0.35 + 0.65 * Math.abs(Math.sin(now / 900 + s.tw));
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(255, 255, 255, ${a})`;
+    ctx.fill();
+  }
+  // Faint magenta nebula blobs.
+  ctx.fillStyle = 'rgba(255, 46, 136, 0.05)';
+  ctx.beginPath(); ctx.arc(W * 0.18, H * 0.22, W * 0.42, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = 'rgba(55, 230, 255, 0.045)';
+  ctx.beginPath(); ctx.arc(W * 0.85, H * 0.75, W * 0.38, 0, Math.PI * 2); ctx.fill();
+}
+
+function drawHUD() {
+  ctx.textAlign = 'center';
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+  ctx.font = `700 ${Math.round(W * 0.085)}px "JetBrains Mono", ui-monospace, monospace`;
+  ctx.fillText(String(score).padStart(4, '0'), W / 2, H * 0.085);
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
+  ctx.font = `600 ${Math.round(W * 0.032)}px "JetBrains Mono", ui-monospace, monospace`;
+  ctx.fillText('S C O R E', W / 2, H * 0.085 + Math.round(W * 0.045));
+  if (best > 0 && state !== 'playing') {
+    ctx.fillStyle = GOLD;
+    ctx.font = `600 ${Math.round(W * 0.036)}px "JetBrains Mono", ui-monospace, monospace`;
+    ctx.fillText(`BEST ${best}`, W / 2, H * 0.085 + Math.round(W * 0.085));
+  }
+}
+
+function drawOverlay() {
+  ctx.textAlign = 'center';
+  if (state === 'ready') {
+    ctx.fillStyle = '#ffffff';
+    ctx.font = `800 ${Math.round(W * 0.115)}px "JetBrains Mono", ui-monospace, monospace`;
+    ctx.fillText('COMET', W / 2, H * 0.34);
+    ctx.fillStyle = MAGENTA;
+    ctx.fillText('DODGE', W / 2, H * 0.34 + Math.round(W * 0.13));
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+    ctx.font = `600 ${Math.round(W * 0.042)}px "JetBrains Mono", ui-monospace, monospace`;
+    ctx.fillText('ONE PROMPT. ONE GAME.', W / 2, H * 0.34 + Math.round(W * 0.21));
+    const pulse = 0.6 + 0.4 * Math.sin(performance.now() / 280);
+    ctx.fillStyle = `rgba(55, 230, 255, ${pulse})`;
+    ctx.font = `700 ${Math.round(W * 0.045)}px "JetBrains Mono", ui-monospace, monospace`;
+    ctx.fillText(AUTOPLAY ? 'WATCH IT FLY' : 'TAP OR PRESS SPACE TO FLY', W / 2, H * 0.62);
+  } else if (state === 'over') {
+    ctx.fillStyle = 'rgba(11, 6, 20, 0.55)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = MAGENTA;
+    ctx.font = `800 ${Math.round(W * 0.11)}px "JetBrains Mono", ui-monospace, monospace`;
+    ctx.fillText('GAME OVER', W / 2, H * 0.4);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = `700 ${Math.round(W * 0.06)}px "JetBrains Mono", ui-monospace, monospace`;
+    ctx.fillText(`SCORE ${score}`, W / 2, H * 0.4 + Math.round(W * 0.1));
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.75)';
+    ctx.font = `600 ${Math.round(W * 0.04)}px "JetBrains Mono", ui-monospace, monospace`;
+    ctx.fillText(AUTOPLAY ? 'THE COMET FLEW. TRY IT YOURSELF.' : 'PRESS R TO FLY AGAIN', W / 2, H * 0.4 + Math.round(W * 0.17));
+  }
+}
+
+function frame(now) {
+  const dt = Math.min(0.05, (now - (frame.last || now)) / 1000);
+  frame.last = now;
+  update(dt);
+  drawBackground(now);
+  for (const a of asteroids) drawAsteroid(a);
+  if (state !== 'ready') drawComet();
+  drawHUD();
+  drawOverlay();
+  if (flash > 0) {
+    ctx.fillStyle = `rgba(255, 46, 136, ${flash * 0.35})`;
+    ctx.fillRect(0, 0, W, H);
+    flash = Math.max(0, flash - dt * 2.2);
+  }
+  requestAnimationFrame(frame);
+}
+
+const pointer = { active: false, x: 0, y: 0 };
+function setPointer(e) {
+  pointer.active = true;
+  pointer.x = e.clientX; pointer.y = e.clientY;
+}
+window.addEventListener('pointerdown', (e) => {
+  setPointer(e);
+  if (state === 'ready') startGame();
+  else if (state === 'over') startGame();
+});
+window.addEventListener('pointermove', setPointer);
+window.addEventListener('pointerup', () => { pointer.active = false; });
+
+window.addEventListener('keydown', (e) => {
+  keys[e.code] = true;
+  if (e.code === 'Space') {
+    e.preventDefault();
+    if (state !== 'playing') startGame();
+  }
+  if (e.code === 'KeyR' && state === 'over') startGame();
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) e.preventDefault();
+});
+window.addEventListener('keyup', (e) => { keys[e.code] = false; });
+
+reset();
+if (AUTOPLAY) startGame();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
