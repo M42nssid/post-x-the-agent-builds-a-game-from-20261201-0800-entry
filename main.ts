@@ -8,9 +8,12 @@
 // views, likes, reposts, quotes and replies from X. Nothing this program writes
 // about the post is scored.
 //
-// POST.json currently holds the starter placeholder address. Replace it with
-// the post's address (https://x.com/<handle>/status/<id>) after posting the
-// video from the public X account, before submitting.
+// POST.json names the live post (https://x.com/K4ngkungbandung/status/2127687961743646845).
+// Before copying, the program reads POST.json back and checks that it parses
+// as JSON and carries a non-empty string "url": a malformed post file fails
+// here with a clear message instead of reaching the gate as a broken copy.
+// The copy itself stays a byte-for-byte copyFileSync, so a valid POST.json
+// produces exactly the same /output bytes as a plain copy would.
 //
 // The game in the video is real: game.html in this repository is the tiny
 // browser game the agent built from the one prompt in the video — a neon comet
@@ -21,15 +24,37 @@
 // stand in for /bot and /output:
 //   mkdir -p out && MAKEFUN_BOT_DIR=. MAKEFUN_OUTPUT_DIR=out node main.ts
 
-import { copyFileSync, mkdirSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const BOT_DIR = process.env.MAKEFUN_BOT_DIR ?? '/bot';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 mkdirSync(OUTPUT_DIR, { recursive: true });
+
+const POST_PATH = join(BOT_DIR, 'POST.json');
+let postText: string;
 try {
-  copyFileSync(join(BOT_DIR, 'POST.json'), join(OUTPUT_DIR, 'POST.json'));
+  postText = readFileSync(POST_PATH, 'utf8');
+} catch (err) {
+  console.error(`POST.json could not be read from ${POST_PATH}: ${(err as Error).message}`);
+  process.exit(1);
+}
+let postData: unknown;
+try {
+  postData = JSON.parse(postText);
+} catch {
+  console.error(`POST.json in ${BOT_DIR} is not valid JSON; refusing to copy it to the output`);
+  process.exit(1);
+}
+const postUrl = (postData as { url?: unknown } | null)?.url;
+if (typeof postUrl !== 'string' || postUrl.length === 0) {
+  console.error(`POST.json in ${BOT_DIR} carries no non-empty string "url"; refusing to copy it to the output`);
+  process.exit(1);
+}
+
+try {
+  copyFileSync(POST_PATH, join(OUTPUT_DIR, 'POST.json'));
 } catch (err) {
   console.error(`POST.json could not be copied from ${BOT_DIR}: ${(err as Error).message}`);
   process.exit(1);
